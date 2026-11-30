@@ -104,8 +104,9 @@ namespace skyline::gpu {
         std::scoped_lock textureLock(*frame.textureView);
 
         auto texture{frame.textureView->texture};
-        if (frame.textureView->format != swapchainFormat || texture->dimensions != swapchainExtent)
-            UpdateSwapchain(frame.textureView->format, texture->dimensions);
+        auto presentExtent{GetPresentExtent(texture->dimensions)};
+        if (frame.textureView->format != swapchainFormat || presentExtent != swapchainExtent)
+            UpdateSwapchain(frame.textureView->format, presentExtent);
 
         int result;
         if (frame.crop && frame.crop != windowCrop) {
@@ -396,56 +397,53 @@ namespace skyline::gpu {
         swapchainImageCount = vkImages.size();
     }
 
-    void PresentationEngine::UpdateSurface(jobject newSurface) {
-        std::scoped_lock guard{mutex};
-
-        auto env{state.jvm->GetEnv()};
-        if (!env->IsSameObject(jSurface, nullptr)) {
-            env->DeleteGlobalRef(jSurface);
-            jSurface = nullptr;
+    texture::Dimensions PresentationEngine::GetPresentExtent(texture::Dimensions source) const {
+        u32 targetHeight;
+        switch (*state.settings->resolutionScale) {
+            case 1:
+                targetHeight = 360;
+                break;
+            case 2:
+                targetHeight = 540;
+                break;
+            default:
+                return source;
         }
-        if (!env->IsSameObject(newSurface, nullptr))
-            jSurface = env->NewGlobalRef(newSurface);
 
-        vkSwapchain.reset();
+        if (!source || source.height <= targetHeight)
+            return source;
 
-        if (jSurface) {
-            window = ANativeWindow_fromSurface(env, jSurface);
-            vkSurface.emplace(gpu.vkInstance, vk::AndroidSurfaceCreateInfoKHR{
-                .window = window,
-            });
-            if (!gpu.vkPhysicalDevice.getSurfaceSupportKHR(gpu.vkQueueFamilyIndex, **vkSurface))
-                throw exception("Vulkan Queue doesn't support presentation with surface");
-            vkSurfaceCapabilities = gpu.vkPhysicalDevice.getSurfaceCapabilitiesKHR(**vkSurface);
+        auto width{static_cast<u32>((static_cast<u64>(source.width) * targetHeight + source.height / 2) / source.height)};
+        texture::Dimensions extent{std::max(width, 1U), targetHeight, source.depth};
 
-            if (swapchainExtent && swapchainFormat)
-                UpdateSwapchain(swapchainFormat, swapchainExtent);
-
-            if (window->common.magic != AndroidNativeWindowMagic)
-                throw exception("ANativeWindow* has unexpected magic: {} instead of {}", span(&window->common.magic, 1).as_string(true), span<const u8>(reinterpret_cast<const u8 *>(&AndroidNativeWindowMagic), sizeof(u32)).as_string(true));
-            if (window->common.version != sizeof(ANativeWindow))
-                throw exception("ANativeWindow* has unexpected version: {} instead of {}", window->common.version, sizeof(ANativeWindow));
-
-            int result;
-            if (windowCrop && (result = window->perform(window, NATIVE_WINDOW_SET_CROP, &windowCrop)))
-                throw exception("Setting the layer crop to ({}-{})x({}-{}) failed with {}", windowCrop.left, windowCrop.right, windowCrop.top, windowCrop.bottom, result);
-
-            if (windowScalingMode != NativeWindowScalingMode::ScaleToWindow && (result = window->perform(window, NATIVE_WINDOW_SET_SCALING_MODE, static_cast<i32>(windowScalingMode))))
-                throw exception("Setting the layer scaling mode to '{}' failed with {}", ToString(windowScalingMode), result);
-
-            if (windowTransform != NativeWindowTransform::Identity && (result = window->perform(window, NATIVE_WINDOW_SET_BUFFERS_TRANSFORM, static_cast<i32>(windowTransform))))
-                throw exception("Setting the buffer transform to '{}' failed with {}", ToString(windowTransform), result);
-
-            if ((result = window->perform(window, NATIVE_WINDOW_ENABLE_FRAME_TIMESTAMPS, true)))
-                throw exception("Enabling frame timestamps failed with {}", result);
-
-            surfaceCondition.notify_all();
-        } else {
-            vkSurface.reset();
-            window = nullptr;
-        }
+        const auto &capabilities{vkSurfaceCapabilities};
+        if (capabilities.maxImageExtent.width && (extent.width < capabilities.minImageExtent.width || extent.height < capabilities.minImageExtent.height || extent.width > capabilities.maxImageExtent.width || extent.height > capabilities.maxImageExtent.height))
+            return source;
+        return extent;
     }
 
+    service::hosbinder::AndroidRect PresentationEngine::ScaleCrop(service::hosbinder::AndroidRect crop, texture::Dimensions source, texture::Dimensions target) {
+        if (!crop || !source || source == target)
+            return crop;
+
+        auto scale{[](u32 value, u32 from, u32 to) -> u32 {
+            return static_cast<u32>((static_cast<u64>(value) * to + from / 2) / from);
+        }};
+        return service::hosbinder::AndroidRect{
+            .left = scale(crop.left, source.width, target.width),
+            .top = scale(crop.top, source.height, target.height),
+            .right = std::min(scale(crop.right, source.width, target.width), target.width),
+            .bottom = std::min(scale(crop.bottom, source.height, target.height), target.height),
+        };
+    }
+
+    void PresentationEngine::UpdateSwapchain(texture::Format format, texture::Dimensions extent) {
+        for (auto &fence : frameFences) {
+            if (fence) {
+                fence->Wait();
+                fence.reset();
+            }
+        }
     u64 PresentationEngine::Present(const std::shared_ptr<TextureView> &texture, i64 timestamp, i64 swapInterval, AndroidRect crop, NativeWindowScalingMode scalingMode, NativeWindowTransform transform, skyline::service::hosbinder::AndroidFence fence, const std::function<void()> &presentCallback) {
         if (!vkSurface.has_value()) {
             // We want this function to generally (not necessarily always) block when a surface is not present to implicitly pause the game
