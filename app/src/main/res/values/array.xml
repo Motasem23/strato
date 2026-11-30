@@ -85,6 +85,11 @@
         <item>21:9 (Ultrawide Mods)</item>
         <item>Device Aspect Ratio (Stretch to fit)</item>
     </string-array>
+    <string-array name="resolution_scales">
+        <item>Native</item>
+        <item>360p</item>
+        <item>540p</item>
+    </string-array>
     <string-array name="frame_generation_modes">
         <item>Stable (Off)</item>
         <item>2x</item>
